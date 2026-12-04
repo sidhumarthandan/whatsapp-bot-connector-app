@@ -355,18 +355,11 @@ export class BaileysService implements OnModuleInit {
           : '+' + rawSenderPhone.split(':')[0].split('@')[0];
         const pushName = senderProfileName || msg.pushName || 'WhatsApp User';
 
-        // 2. Greeting / Menu request: user says hi / hello / menu / hey / etc.
+        // 2. Strict Bot Trigger: ONLY open menu when user explicitly types "@bot"
+        // Ignores casual greetings like "hi", "hello", "menu", etc.
         const isMenuTrigger =
-          normalizedText === 'hi' ||
-          normalizedText === 'hello' ||
-          normalizedText === 'hey' ||
-          normalizedText === 'menu' ||
-          normalizedText === 'start' ||
-          normalizedText === '!menu' ||
-          normalizedText.startsWith('hi') ||
-          normalizedText.startsWith('hello') ||
-          normalizedText.startsWith('menu') ||
-          normalizedText.includes('menu');
+          !extracted.isInteractiveClick &&
+          /(?:^|\s)@bot(?:\s|$|[!?,.:;])/i.test(messageText);
 
         if (isMenuTrigger) {
           console.log('\n====================================================');
