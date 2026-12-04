@@ -15,6 +15,26 @@ import * as fs from 'fs';
 import { ConfigService } from '@nestjs/config';
 import { WhatsappService } from './whatsapp.service';
 import { GroupsService } from '../groups/groups.service';
+import {
+  extractInteractiveOrTextInput,
+  sendInteractiveButtons,
+} from './baileys-buttons.helper';
+
+interface BotMenuOption {
+  id: string;
+  menuId: string;
+  label: string;
+  keywords: string[];
+  replyTitle: string;
+  responseData: Record<string, any>;
+}
+
+interface BotMenuConfig {
+  title: string;
+  greeting: string;
+  footer: string;
+  options: BotMenuOption[];
+}
 
 @Injectable()
 export class BaileysService implements OnModuleInit {
@@ -191,14 +211,9 @@ export class BaileysService implements OnModuleInit {
           continue;
         }
 
-        // Robust message text extraction
-        const messageText = (
-          msg.message?.conversation ||
-          msg.message?.extendedTextMessage?.text ||
-          msg.message?.ephemeralMessage?.message?.conversation ||
-          msg.message?.ephemeralMessage?.message?.extendedTextMessage?.text ||
-          ''
-        ).trim();
+        // Extract plain text OR interactive button click ID (quick_reply / single_select / list)
+        const extracted = extractInteractiveOrTextInput(msg.message);
+        const messageText = extracted.text;
 
         if (!messageText) continue;
 
@@ -362,57 +377,63 @@ export class BaileysService implements OnModuleInit {
           console.log(`💬 Message     : "${messageText}"`);
           console.log('====================================================');
 
-          const menuPrompt =
-            `👋 *Welcome to Account Services Bot!*\n` +
+          const menuConfig = this.loadBotMenuConfig();
+          const fallbackLines = menuConfig.options.map((opt) => `*${opt.label}*`);
+          const fallbackMenuPrompt =
+            `${menuConfig.title}\n` +
             `📍 *Group:* ${groupName}\n\n` +
-            `Please select an option by replying with *1* or *2*:\n` +
-            `1️⃣ *1. Closing statement*\n` +
-            `2️⃣ *2. Check balance*\n\n` +
-            `_Reply with 1 or 2._`;
+            `${menuConfig.greeting}\n` +
+            `${fallbackLines.join('\n')}\n\n` +
+            `_${menuConfig.footer}_`;
 
           try {
-            const sent = await this.sock.sendMessage(remoteJid, { text: menuPrompt });
+            const sent = await sendInteractiveButtons(
+              this.sock,
+              remoteJid,
+              {
+                title: menuConfig.title,
+                text: `📍 *Group:* ${groupName}\n\n${menuConfig.greeting}`,
+                footer: menuConfig.footer,
+                buttons: menuConfig.options.map((opt) => ({
+                  id: opt.id,
+                  text: opt.label,
+                })),
+              },
+              {
+                onMessagePrepared: (id) => this.botSentMessageIds.add(id),
+              },
+            );
             if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
-            // Record active menu session for this group
             this.activeGroupMenus.set(remoteJid, Date.now());
-            console.log(`✅ [BOT SENT MENU] Posted menu into "${groupName}". Group is now waiting for option selection.`);
+            console.log(`✅ [BOT SENT INTERACTIVE MENU] Posted ${menuConfig.options.length} interactive buttons into "${groupName}".`);
           } catch (err) {
-            console.error(`❌ [BOT MENU SEND FAILED]:`, err);
-            this.logger.error(`Failed to send menu: ${err.message}`);
+            this.logger.warn(
+              `Interactive buttons failed (${err.message}); falling back to plain text menu.`,
+            );
+            try {
+              const sent = await this.sock.sendMessage(remoteJid, { text: fallbackMenuPrompt });
+              if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+              this.activeGroupMenus.set(remoteJid, Date.now());
+              console.log(`✅ [BOT SENT TEXT MENU] Posted fallback menu into "${groupName}".`);
+            } catch (fallbackErr) {
+              console.error(`❌ [BOT MENU SEND FAILED]:`, fallbackErr);
+              this.logger.error(`Failed to send menu: ${fallbackErr.message}`);
+            }
           }
           continue;
         }
 
-        // 3. Exact user selection: User replies "1" (or "closing statement") or "2" (or "check balance")
-        let selectedMenu = '';
-        let optionNumber = '';
-
-        if (
-          normalizedText === '1' ||
-          normalizedText === 'closing statement' ||
-          normalizedText === 'clossing statement' ||
-          normalizedText === '1. closing statement' ||
-          normalizedText.startsWith('1 ') ||
-          normalizedText.startsWith('1.')
-        ) {
-          selectedMenu = 'CLOSING_STATEMENT';
-          optionNumber = '1. Closing statement';
-        } else if (
-          normalizedText === '2' ||
-          normalizedText === 'check balance' ||
-          normalizedText === 'balance' ||
-          normalizedText === '2. check balance' ||
-          normalizedText.startsWith('2 ') ||
-          normalizedText.startsWith('2.')
-        ) {
-          selectedMenu = 'CHECK_BALANCE';
-          optionNumber = '2. Check balance';
-        }
+        // 3. Exact user selection driven dynamically by data/bot-menu.json
+        const menuConfig = this.loadBotMenuConfig();
+        const matchedOption = this.findMatchingMenuOption(normalizedText, menuConfig.options);
 
         // If not a recognized option, do not reply automatically
-        if (!selectedMenu) {
+        if (!matchedOption) {
           continue;
         }
+
+        const selectedMenu = matchedOption.menuId;
+        const optionNumber = matchedOption.label;
 
         // STATEFUL CHECK: Has the bot menu been shown to this group within the last 5 minutes?
         // If NO menu was shown, ignore direct 1 / 2 to avoid false triggers in regular chat!
@@ -468,7 +489,11 @@ export class BaileysService implements OnModuleInit {
         console.log(`👥 Group Name   : ${groupName}`);
         console.log(`📌 Group ID     : ${remoteJid}`);
         console.log(`👤 User Phone   : ${userPhone}`);
-        console.log(`🔢 User Typed   : "${messageText}"`);
+        console.log(
+          extracted.isInteractiveClick
+            ? `🔘 Button Tap   : "${extracted.displayText || messageText}" (id: "${messageText}")`
+            : `🔢 User Typed   : "${messageText}"`,
+        );
         console.log(`📄 Option Chosen: ${optionNumber}`);
         console.log('====================================================');
 
@@ -482,7 +507,7 @@ export class BaileysService implements OnModuleInit {
           messageId,
         );
 
-        // Clean Output Data with full Group & Participant details
+        // Clean Output Data with full Group, Participant, and JSON option details
         const interactionData = {
           groupDetails: {
             groupName,
@@ -498,19 +523,15 @@ export class BaileysService implements OnModuleInit {
             phone: userPhone,
           },
           selectedOption: optionNumber,
+          optionResponse: matchedOption.responseData,
           timestamp: new Date().toISOString(),
         };
 
         console.log(`\n📊 [CONSOLE DATA] Complete Real-time Interaction:`);
         console.log(JSON.stringify(interactionData, null, 2));
 
-        // Short & clean confirmation message back to WhatsApp Group
-        const replyText =
-          `✅ *Option Recorded!*\n` +
-          `• *Group:* ${groupName}\n` +
-          `• *User:* ${pushName} (${userPhone})\n` +
-          `• *Total Members:* ${totalParticipants}\n` +
-          `• *Selected Option:* ${optionNumber}`;
+        // Send only the main option answer to WhatsApp Group (keep metadata in terminal/Make)
+        const replyText = this.formatOptionResponse(matchedOption);
 
         // Send confirmation back into WhatsApp group
         try {
@@ -591,6 +612,104 @@ export class BaileysService implements OnModuleInit {
     }
 
     return null;
+  }
+
+  /**
+   * Loads menu options dynamically from data/bot-menu.json
+   */
+  private loadBotMenuConfig(): BotMenuConfig {
+    const menuFilePath = path.join(process.cwd(), 'data', 'bot-menu.json');
+    try {
+      const raw = fs.readFileSync(menuFilePath, 'utf8');
+      const parsed = JSON.parse(raw) as BotMenuConfig;
+      if (Array.isArray(parsed?.options) && parsed.options.length > 0) {
+        return parsed;
+      }
+    } catch (err) {
+      this.logger.warn(`Failed to read data/bot-menu.json (${err.message}); using built-in default menu.`);
+    }
+
+    return {
+      title: '🛍️ Order Services Bot',
+      greeting: 'Please choose one of the 3 options below:',
+      footer: 'Tap a button or reply with 1, 2, or 3',
+      options: [
+        {
+          id: '1',
+          menuId: 'VIEW_ORDERS',
+          label: '1. View Orders',
+          keywords: ['1', '1.', 'view orders', 'orders'],
+          replyTitle: '📦 Recent Orders Summary',
+          responseData: { totalOrders: 3, status: 'ACTIVE' },
+        },
+        {
+          id: '2',
+          menuId: 'TRACK_DELIVERY',
+          label: '2. Track Delivery',
+          keywords: ['2', '2.', 'track delivery', 'track', 'delivery'],
+          replyTitle: '🚚 Live Delivery Status',
+          responseData: { trackingNumber: 'SG-EXP-884920', status: 'OUT_FOR_DELIVERY' },
+        },
+        {
+          id: '3',
+          menuId: 'VIEW_INVOICES',
+          label: '3. View Invoices',
+          keywords: ['3', '3.', 'view invoices', 'invoices', 'invoice'],
+          replyTitle: '🧾 Billing & Invoice Summary',
+          responseData: { invoiceNumber: 'INV-SG-2026-09', status: 'PARTIAL_PAID' },
+        },
+      ],
+    };
+  }
+
+  private findMatchingMenuOption(
+    normalizedText: string,
+    options: BotMenuOption[],
+  ): BotMenuOption | null {
+    for (const opt of options) {
+      const idLower = opt.id.toLowerCase();
+      const labelLower = opt.label.toLowerCase();
+      const keywords = (opt.keywords || []).map((k) => k.toLowerCase());
+
+      if (
+        normalizedText === idLower ||
+        normalizedText === labelLower ||
+        keywords.includes(normalizedText) ||
+        normalizedText.startsWith(`${idLower} `) ||
+        normalizedText.startsWith(`${idLower}.`)
+      ) {
+        return opt;
+      }
+    }
+    return null;
+  }
+
+  private formatOptionResponse(option: BotMenuOption): string {
+    const lines: string[] = [`*${option.replyTitle}*`];
+    const data = option.responseData || {};
+
+    for (const [key, value] of Object.entries(data)) {
+      const label = key
+        .replace(/([A-Z])/g, ' $1')
+        .replace(/^./, (c) => c.toUpperCase())
+        .trim();
+
+      if (Array.isArray(value)) {
+        lines.push(`• *${label}:*`);
+        value.forEach((item, index) => {
+          if (item && typeof item === 'object') {
+            const summary = Object.values(item).join(' | ');
+            lines.push(`  ${index + 1}. ${summary}`);
+          } else {
+            lines.push(`  ${index + 1}. ${String(item)}`);
+          }
+        });
+      } else {
+        lines.push(`• *${label}:* ${String(value)}`);
+      }
+    }
+
+    return lines.join('\n');
   }
 
   /**

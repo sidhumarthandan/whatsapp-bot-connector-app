@@ -1,0 +1,67 @@
+{
+  "title": "🛍️ Order Services Bot",
+  "greeting": "Please choose one of the 3 options below:",
+  "footer": "Tap a button or reply with 1, 2, or 3",
+  "options": [
+    {
+      "id": "1",
+      "menuId": "VIEW_ORDERS",
+      "label": "1. View Orders",
+      "keywords": ["1", "1.", "view orders", "orders", "order", "1. view orders"],
+      "replyTitle": "📦 Recent Orders Summary",
+      "responseData": {
+        "totalOrders": 3,
+        "orders": [
+          {
+            "orderId": "ORD-2026-101",
+            "item": "Cloud Gateway License",
+            "amount": "S$450.00",
+            "status": "DELIVERED"
+          },
+          {
+            "orderId": "ORD-2026-102",
+            "item": "API Add-on Pack",
+            "amount": "S$180.00",
+            "status": "PROCESSING"
+          },
+          {
+            "orderId": "ORD-2026-103",
+            "item": "Priority Support Plan",
+            "amount": "S$299.00",
+            "status": "DISPATCHED"
+          }
+        ]
+      }
+    },
+    {
+      "id": "2",
+      "menuId": "TRACK_DELIVERY",
+      "label": "2. Track Delivery",
+      "keywords": ["2", "2.", "track delivery", "track", "delivery", "shipment", "tracking", "2. track delivery"],
+      "replyTitle": "🚚 Live Delivery Status",
+      "responseData": {
+        "orderId": "ORD-2026-103",
+        "trackingNumber": "SG-EXP-884920",
+        "courier": "SingPost Express",
+        "currentHub": "Singapore Central Sorting Hub",
+        "estimatedDelivery": "Tomorrow, 2:00 PM - 5:00 PM",
+        "status": "OUT_FOR_DELIVERY"
+      }
+    },
+    {
+      "id": "3",
+      "menuId": "VIEW_INVOICES",
+      "label": "3. View Invoices",
+      "keywords": ["3", "3.", "view invoices", "invoices", "invoice", "billing", "3. view invoices"],
+      "replyTitle": "🧾 Billing & Invoice Summary",
+      "responseData": {
+        "invoiceNumber": "INV-SG-2026-09",
+        "billingPeriod": "December 2026",
+        "paidAmount": "S$630.00",
+        "outstandingBalance": "S$299.00",
+        "dueDate": "10-Dec-2026",
+        "status": "PARTIAL_PAID"
+      }
+    }
+  ]
+}
