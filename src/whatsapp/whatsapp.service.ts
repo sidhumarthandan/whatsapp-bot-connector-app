@@ -196,28 +196,84 @@ export class WhatsappService {
   }
 
   /**
-   * Sends a message dynamically to a target WhatsApp group using Meta Graph API
+   * Sends a message dynamically to a target WhatsApp group using Baileys or Meta API
+   * Supports:
+   * 1. Exact Group Name (e.g. "Group 1", "Group 2")
+   * 2. Group JID (e.g. "120363xxx@g.us")
+   * 3. Broadcast to all allowed groups ("ALL" or "broadcast")
    */
   async sendGroupMessage(
-    groupId: string,
+    groupIdOrName: string,
     message: string,
     overridePhoneNumberId?: string,
-  ): Promise<SendMessageResponse | any> {
-    // If Baileys is connected and destination is a WhatsApp Web group JID
-    if (groupId.endsWith('@g.us') && this.baileysService?.isConnected) {
+  ): Promise<any> {
+    // 1. If Baileys (WhatsApp Web) is connected
+    if (this.baileysService?.isConnected) {
+      const rawAllowed = this.configService.get<string>('ALLOWED_GROUPS') || '';
+      const allowedList = rawAllowed
+        .split(',')
+        .map((g) => g.trim().toLowerCase())
+        .filter((g) => g.length > 0);
+
+      // Support "ALL" or "broadcast" to send to every whitelisted group
+      if (
+        groupIdOrName.toUpperCase() === 'ALL' ||
+        groupIdOrName.toLowerCase() === 'broadcast'
+      ) {
+        const results = [];
+        for (const allowedName of allowedList) {
+          const resolved = await this.baileysService.resolveGroupJid(allowedName);
+          if (resolved) {
+            try {
+              const sent = await this.baileysService.sendTextMessage(resolved.jid, message);
+              results.push({
+                group: resolved.subject,
+                groupId: resolved.jid,
+                messageId: sent?.key?.id,
+                status: 'SENT',
+              });
+            } catch (err) {
+              results.push({
+                group: resolved.subject,
+                error: err.message,
+                status: 'FAILED',
+              });
+            }
+          }
+        }
+        return {
+          broadcast: true,
+          totalSent: results.filter((r) => r.status === 'SENT').length,
+          results,
+        };
+      }
+
+      // Single Group: Resolve Group Name (e.g. "Group 1") or JID
+      const resolved = await this.baileysService.resolveGroupJid(groupIdOrName);
+      if (!resolved) {
+        throw new Error(
+          `WhatsApp group matching "${groupIdOrName}" could not be found. Make sure the bot is added to that group or pass the exact JID.`,
+        );
+      }
+
       try {
-        const sendResult = await this.baileysService.sendTextMessage(groupId, message);
-        this.logger.log(`Message sent directly via WhatsApp Web to group: ${groupId}`);
+        const sendResult = await this.baileysService.sendTextMessage(resolved.jid, message);
+        this.logger.log(`Message sent directly via WhatsApp Web to group: "${resolved.subject}" (${resolved.jid})`);
         return {
           platform: 'whatsapp_web_baileys',
-          sentToGroup: groupId,
+          sentToGroup: resolved.subject,
+          groupId: resolved.jid,
           messageId: sendResult?.key?.id,
+          message,
           success: true,
         };
       } catch (err) {
-        this.logger.error(`Error sending via Baileys to ${groupId}: ${err.message}`);
+        this.logger.error(`Error sending via Baileys to ${resolved.jid}: ${err.message}`);
+        throw err;
       }
     }
+
+    const groupId = groupIdOrName;
 
     const phoneNumberId =
       overridePhoneNumberId ||

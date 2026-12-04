@@ -1,6 +1,8 @@
 import { Injectable, OnModuleInit, Logger, Inject, forwardRef } from '@nestjs/common';
 import makeWASocket, {
   DisconnectReason,
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   useMultiFileAuthState,
   WASocket,
 } from '@whiskeysockets/baileys';
@@ -25,6 +27,17 @@ export class BaileysService implements OnModuleInit {
   // Track messages sent by bot to prevent any loop
   private readonly botSentMessageIds = new Set<string>();
 
+  // Cache group metadata to avoid repeated network roundtrips
+  private readonly groupMetaCache = new Map<string, any>();
+
+  // Map LID and JID to real contacts and profile names
+  private readonly contactsMap = new Map<string, any>();
+
+  // Track active menu sessions per group (groupId -> timestamp of last menu sent)
+  // Ensures user cannot trigger 1 or 2 without bot menu having been sent first
+  private readonly activeGroupMenus = new Map<string, number>();
+  private readonly MENU_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes TTL
+
   constructor(
     private readonly configService: ConfigService,
     @Inject(forwardRef(() => WhatsappService))
@@ -43,13 +56,63 @@ export class BaileysService implements OnModuleInit {
     const authPath = path.join(process.cwd(), 'auth_info_baileys');
     const { state, saveCreds } = await useMultiFileAuthState(authPath);
 
+    // Fetch live WhatsApp Web client version to prevent 405 Connection Failure from stale hardcoded version
+    let waVersion: [number, number, number] | undefined;
+    try {
+      const waWeb = await fetchLatestWaWebVersion();
+      if (waWeb.isLatest) {
+        waVersion = waWeb.version;
+      } else {
+        const baileysLatest = await fetchLatestBaileysVersion();
+        waVersion = baileysLatest.version;
+      }
+      this.logger.log(`Connecting using WhatsApp Web version: ${waVersion.join('.')}`);
+    } catch (err) {
+      this.logger.warn(`Could not fetch latest WhatsApp Web version, using default: ${err.message}`);
+    }
+
     this.sock = makeWASocket({
+      ...(waVersion ? { version: waVersion } : {}),
       auth: state,
       logger: pino({ level: 'silent' }),
       printQRInTerminal: false, // We use custom qrcode-terminal for clear rendering
     });
 
     this.sock.ev.on('creds.update', saveCreds);
+
+    this.sock.ev.on('contacts.upsert', (contacts) => {
+      for (const c of contacts) {
+        if (c.id) this.contactsMap.set(c.id, c);
+        if (c.lid) this.contactsMap.set(c.lid, c);
+      }
+    });
+
+    this.sock.ev.on('contacts.update', (updates) => {
+      for (const update of updates) {
+        const existing = this.contactsMap.get(update.id!) || {};
+        this.contactsMap.set(update.id!, { ...existing, ...update });
+      }
+    });
+
+    // Real-time Group Name / Subject updates from WhatsApp
+    this.sock.ev.on('groups.update', async (updates) => {
+      for (const update of updates) {
+        if (!update.id) continue;
+        const existing = this.groupMetaCache.get(update.id) || {};
+        this.groupMetaCache.set(update.id, { ...existing, ...update });
+        this.logger.log(`Live Group Name Updated: ${update.id} -> "${update.subject || 'Updated'}"`);
+      }
+    });
+
+    // Real-time Group Member join / leave updates
+    this.sock.ev.on('group-participants.update', async ({ id, participants, action }) => {
+      if (id && this.sock) {
+        try {
+          const fresh = await this.sock.groupMetadata(id);
+          if (fresh) this.groupMetaCache.set(id, fresh);
+        } catch (e) {}
+      }
+    });
 
     this.sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
@@ -96,6 +159,23 @@ export class BaileysService implements OnModuleInit {
         this.isConnected = true;
         this.logger.log('🎉 WHATSAPP BOT CONNECTED SUCCESSFULLY VIA WHATSAPP WEB!');
         this.logger.log('🤖 Ready to listen to queries in your WhatsApp Groups!');
+
+        // Preload and cache all participating groups immediately on connection
+        try {
+          const participating = await this.sock.groupFetchAllParticipating();
+          for (const [jid, meta] of Object.entries(participating)) {
+            this.groupMetaCache.set(jid, meta);
+          }
+          this.logger.log(`Synced ${this.groupMetaCache.size} WhatsApp groups into memory cache.`);
+          console.log('\n=============================================================');
+          console.log('📋 [DETECTED WHATSAPP GROUPS & PERMANENT IDs]:');
+          for (const [jid, meta] of Object.entries(participating)) {
+            console.log(`👉 Group Name: "${meta.subject}"  --->  ID: ${jid}`);
+          }
+          console.log('=============================================================\n');
+        } catch (err) {
+          this.logger.warn(`Could not preload groups: ${err.message}`);
+        }
       }
     });
 
@@ -124,28 +204,33 @@ export class BaileysService implements OnModuleInit {
 
         const remoteJid = msg.key.remoteJid || '';
         const isGroup = remoteJid.endsWith('@g.us');
-        const senderJid = msg.key.participant || remoteJid;
-        const userPhone = senderJid.replace('@s.whatsapp.net', '').replace('@g.us', '');
 
-        const normalizedText = messageText.toLowerCase();
+        // STRICT PRIVACY: Ignore all 1-on-1 / personal chats immediately and silently
+        if (!isGroup) {
+          continue;
+        }
 
-        // Fetch Real Group Details if it is a group
-        let groupName = isGroup ? 'WhatsApp Group' : 'Direct Personal Chat';
-        let totalParticipants = 1;
-        let groupDesc = '';
-
-        if (isGroup && this.sock) {
+        // 1. Fetch Live Group Metadata (from in-memory cache or WhatsApp server)
+        let groupMeta: any = this.groupMetaCache.get(remoteJid);
+        if (!groupMeta && this.sock) {
           try {
-            const groupMeta = await this.sock.groupMetadata(remoteJid);
-            groupName = groupMeta.subject || groupName;
-            totalParticipants = groupMeta.participants?.length || 1;
-            groupDesc = groupMeta.desc?.toString() || '';
+            groupMeta = await this.sock.groupMetadata(remoteJid);
+            if (groupMeta) this.groupMetaCache.set(remoteJid, groupMeta);
           } catch (err) {
-            groupName = `Group (${remoteJid.slice(0, 15)}...)`;
+            try {
+              const allGroups = await this.sock.groupFetchAllParticipating();
+              for (const [gJid, gMeta] of Object.entries(allGroups)) {
+                this.groupMetaCache.set(gJid, gMeta);
+              }
+              groupMeta = this.groupMetaCache.get(remoteJid);
+            } catch (e) {}
           }
         }
 
-        // Privacy Whitelist: Only process groups configured in ALLOWED_GROUPS (.env)
+        let groupName = groupMeta?.subject || 'WhatsApp Group';
+
+        // 2. STRICT PRIVACY FILTER: Only process groups configured in ALLOWED_GROUPS (.env)
+        // If not in allowed list, SILENTLY DROP WITH ZERO LOGS (no console output, no trace!)
         const rawAllowedGroups = this.configService.get<string>('ALLOWED_GROUPS');
         if (rawAllowedGroups && rawAllowedGroups.trim().length > 0) {
           const allowedList = rawAllowedGroups
@@ -153,32 +238,127 @@ export class BaileysService implements OnModuleInit {
             .map((g) => g.trim().toLowerCase())
             .filter((g) => g.length > 0);
 
-          const isAllowed = isGroup && allowedList.some(
+          const groupSubjectLower = groupName.toLowerCase();
+          const remoteJidLower = remoteJid.toLowerCase();
+
+          const isAllowed = allowedList.some(
             (allowed) =>
-              groupName.toLowerCase().includes(allowed) ||
-              allowed.includes(groupName.toLowerCase()) ||
-              remoteJid.toLowerCase() === allowed,
+              groupSubjectLower === allowed ||
+              groupSubjectLower.includes(allowed) ||
+              allowed.includes(groupSubjectLower) ||
+              remoteJidLower === allowed,
           );
 
           if (!isAllowed) {
-            // Strictly ignore personal messages and unapproved groups for privacy!
+            // SILENT SKIP: Never log or inspect non-whitelisted groups!
             continue;
           }
         }
 
-        // 2. Greeting / Menu request: user must explicitly say hi / hello / menu
-        if (
+        // Only log for ALLOWED groups to give clear visibility
+        console.log(`📩 [ALLOWED GROUP MSG] Chat: "${groupName}" | Text: "${messageText}"`);
+
+        // Initial sender JID
+        let senderJid = msg.key.participant;
+        if (!senderJid) {
+          if (msg.key.fromMe && this.sock?.user?.id) {
+            senderJid = this.sock.user.id;
+          } else {
+            senderJid = remoteJid;
+          }
+        }
+
+        const normalizedText = messageText.toLowerCase();
+
+        // 3. Extract Group Details
+        let groupBio = groupMeta?.desc?.toString() || 'No description';
+        let totalParticipants = groupMeta?.participants?.length || 1;
+        const groupCreatedDate = groupMeta?.creation
+          ? new Date(groupMeta.creation * 1000).toLocaleString()
+          : 'Unknown';
+        const groupOwner = groupMeta?.owner
+          ? (groupMeta.owner.startsWith('+') ? groupMeta.owner : '+' + groupMeta.owner.split(':')[0].split('@')[0])
+          : 'Unknown';
+
+        let membersSummary = (groupMeta?.participants || []).map((p: any) => {
+          // Resolve real mobile number (resolves LIDs to phone numbers)
+          let rawPhone = p.phoneNumber || '';
+          if (!rawPhone && p.id && p.id.endsWith('@s.whatsapp.net')) {
+            rawPhone = p.id;
+          }
+          if (!rawPhone && p.jid && p.jid.endsWith('@s.whatsapp.net')) {
+            rawPhone = p.jid;
+          }
+          if (!rawPhone && p.id && this.contactsMap.has(p.id)) {
+            rawPhone = this.contactsMap.get(p.id).phoneNumber || '';
+          }
+          const cleanPhone = rawPhone
+            ? (rawPhone.startsWith('+') ? rawPhone : '+' + rawPhone.split(':')[0].split('@')[0])
+            : '+' + p.id.split('@')[0];
+
+          // Resolve Profile Name
+          const contactInfo = this.contactsMap.get(p.id) || this.contactsMap.get(p.lid || '') || {};
+          const profileName = p.notify || p.name || contactInfo.notify || contactInfo.name || 'WhatsApp Member';
+
+          return {
+            name: profileName,
+            phone: cleanPhone,
+            role: p.admin === 'superadmin' ? 'Super Admin' : p.admin === 'admin' ? 'Admin' : 'Member',
+          };
+        });
+
+        // 4. Resolve Sender's Real Phone Number and Profile Name
+        let rawSenderPhone = '';
+        let senderProfileName = msg.pushName || '';
+
+        if (groupMeta && groupMeta.participants) {
+          const participantRecord = groupMeta.participants.find(
+            (p: any) => p.id === senderJid || p.lid === senderJid,
+          );
+          if (participantRecord) {
+            rawSenderPhone = participantRecord.phoneNumber || (participantRecord.id?.endsWith('@s.whatsapp.net') ? participantRecord.id : '');
+            if (!senderProfileName) {
+              senderProfileName = participantRecord.notify || participantRecord.name || '';
+            }
+          }
+        }
+
+        if (!rawSenderPhone) {
+          const contact = this.contactsMap.get(senderJid);
+          if (contact) {
+            rawSenderPhone = contact.phoneNumber || (contact.id?.endsWith('@s.whatsapp.net') ? contact.id : '');
+            if (!senderProfileName) senderProfileName = contact.notify || contact.name || '';
+          }
+        }
+
+        if (!rawSenderPhone) {
+          rawSenderPhone = senderJid;
+        }
+
+        const userPhone = rawSenderPhone.startsWith('+')
+          ? rawSenderPhone
+          : '+' + rawSenderPhone.split(':')[0].split('@')[0];
+        const pushName = senderProfileName || msg.pushName || 'WhatsApp User';
+
+        // 2. Greeting / Menu request: user says hi / hello / menu / hey / etc.
+        const isMenuTrigger =
           normalizedText === 'hi' ||
           normalizedText === 'hello' ||
+          normalizedText === 'hey' ||
           normalizedText === 'menu' ||
           normalizedText === 'start' ||
-          normalizedText === '!menu'
-        ) {
+          normalizedText === '!menu' ||
+          normalizedText.startsWith('hi') ||
+          normalizedText.startsWith('hello') ||
+          normalizedText.startsWith('menu') ||
+          normalizedText.includes('menu');
+
+        if (isMenuTrigger) {
           console.log('\n====================================================');
-          console.log('👋 USER REQUESTED MENU');
+          console.log('👋 USER REQUESTED MENU IN ALLOWED GROUP');
           console.log(`👥 Group Name  : ${groupName}`);
           console.log(`📌 Group ID    : ${remoteJid}`);
-          console.log(`👤 User Phone  : +${userPhone}`);
+          console.log(`👤 User Phone  : ${userPhone}`);
           console.log(`💬 Message     : "${messageText}"`);
           console.log('====================================================');
 
@@ -193,14 +373,17 @@ export class BaileysService implements OnModuleInit {
           try {
             const sent = await this.sock.sendMessage(remoteJid, { text: menuPrompt });
             if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
-            console.log(`✅ [BOT SENT MENU] Posted menu into "${groupName}"`);
+            // Record active menu session for this group
+            this.activeGroupMenus.set(remoteJid, Date.now());
+            console.log(`✅ [BOT SENT MENU] Posted menu into "${groupName}". Group is now waiting for option selection.`);
           } catch (err) {
+            console.error(`❌ [BOT MENU SEND FAILED]:`, err);
             this.logger.error(`Failed to send menu: ${err.message}`);
           }
           continue;
         }
 
-        // 3. Exact user selection: User must reply "1" (or "closing statement") or "2" (or "check balance")
+        // 3. Exact user selection: User replies "1" (or "closing statement") or "2" (or "check balance")
         let selectedMenu = '';
         let optionNumber = '';
 
@@ -208,7 +391,9 @@ export class BaileysService implements OnModuleInit {
           normalizedText === '1' ||
           normalizedText === 'closing statement' ||
           normalizedText === 'clossing statement' ||
-          normalizedText === '1. closing statement'
+          normalizedText === '1. closing statement' ||
+          normalizedText.startsWith('1 ') ||
+          normalizedText.startsWith('1.')
         ) {
           selectedMenu = 'CLOSING_STATEMENT';
           optionNumber = '1. Closing statement';
@@ -216,7 +401,9 @@ export class BaileysService implements OnModuleInit {
           normalizedText === '2' ||
           normalizedText === 'check balance' ||
           normalizedText === 'balance' ||
-          normalizedText === '2. check balance'
+          normalizedText === '2. check balance' ||
+          normalizedText.startsWith('2 ') ||
+          normalizedText.startsWith('2.')
         ) {
           selectedMenu = 'CHECK_BALANCE';
           optionNumber = '2. Check balance';
@@ -227,11 +414,60 @@ export class BaileysService implements OnModuleInit {
           continue;
         }
 
+        // STATEFUL CHECK: Has the bot menu been shown to this group within the last 5 minutes?
+        // If NO menu was shown, ignore direct 1 / 2 to avoid false triggers in regular chat!
+        const lastMenuTimestamp = this.activeGroupMenus.get(remoteJid);
+        const isMenuSessionActive =
+          lastMenuTimestamp && Date.now() - lastMenuTimestamp <= this.MENU_SESSION_TTL_MS;
+
+        if (!isMenuSessionActive) {
+          console.log(`⚠️ Option "${messageText}" ignored because menu was not requested first in "${groupName}".`);
+          continue;
+        }
+
+        // Consume active menu session so duplicate or subsequent numbers do not re-trigger
+        this.activeGroupMenus.delete(remoteJid);
+
+        // Live Metadata Refresh from WhatsApp server:
+        // Ensures newly changed group names, bios, or member additions are 100% current!
+        if (this.sock) {
+          try {
+            const freshMeta = await this.sock.groupMetadata(remoteJid);
+            if (freshMeta) {
+              groupMeta = freshMeta;
+              this.groupMetaCache.set(remoteJid, freshMeta);
+              groupName = freshMeta.subject || groupName;
+              groupBio = freshMeta.desc?.toString() || groupBio;
+              totalParticipants = freshMeta.participants?.length || totalParticipants;
+              membersSummary = (freshMeta.participants || []).map((p: any) => {
+                let rawPhone = p.phoneNumber || '';
+                if (!rawPhone && p.id && p.id.endsWith('@s.whatsapp.net')) rawPhone = p.id;
+                if (!rawPhone && p.jid && p.jid.endsWith('@s.whatsapp.net')) rawPhone = p.jid;
+                if (!rawPhone && p.id && this.contactsMap.has(p.id)) {
+                  rawPhone = this.contactsMap.get(p.id).phoneNumber || '';
+                }
+                const cleanPhone = rawPhone
+                  ? (rawPhone.startsWith('+') ? rawPhone : '+' + rawPhone.split(':')[0].split('@')[0])
+                  : '+' + p.id.split('@')[0];
+
+                const contactInfo = this.contactsMap.get(p.id) || this.contactsMap.get(p.lid || '') || {};
+                const profileName = p.notify || p.name || contactInfo.notify || contactInfo.name || 'WhatsApp Member';
+
+                return {
+                  name: profileName,
+                  phone: cleanPhone,
+                  role: p.admin === 'superadmin' ? 'Super Admin' : p.admin === 'admin' ? 'Admin' : 'Member',
+                };
+              });
+            }
+          } catch (e) {}
+        }
+
         console.log('\n====================================================');
         console.log('📢 USER SELECTED OPTION IN WHATSAPP GROUP!');
         console.log(`👥 Group Name   : ${groupName}`);
         console.log(`📌 Group ID     : ${remoteJid}`);
-        console.log(`👤 User Phone   : +${userPhone}`);
+        console.log(`👤 User Phone   : ${userPhone}`);
         console.log(`🔢 User Typed   : "${messageText}"`);
         console.log(`📄 Option Chosen: ${optionNumber}`);
         console.log('====================================================');
@@ -246,25 +482,34 @@ export class BaileysService implements OnModuleInit {
           messageId,
         );
 
-        // Clean Output Data requested for this interaction
+        // Clean Output Data with full Group & Participant details
         const interactionData = {
-          groupName,
-          groupId: remoteJid,
-          totalParticipants,
-          groupDescription: groupDesc || undefined,
-          userPhone: `+${userPhone}`,
+          groupDetails: {
+            groupName,
+            groupId: remoteJid,
+            groupBio,
+            createdAt: groupCreatedDate,
+            createdBy: groupOwner,
+            totalParticipants,
+            membersList: membersSummary,
+          },
+          userDetails: {
+            name: pushName,
+            phone: userPhone,
+          },
           selectedOption: optionNumber,
           timestamp: new Date().toISOString(),
         };
 
-        console.log(`📊 [CONSOLE DATA] Interaction Recorded:`);
+        console.log(`\n📊 [CONSOLE DATA] Complete Real-time Interaction:`);
         console.log(JSON.stringify(interactionData, null, 2));
 
         // Short & clean confirmation message back to WhatsApp Group
         const replyText =
           `✅ *Option Recorded!*\n` +
           `• *Group:* ${groupName}\n` +
-          `• *User:* +${userPhone}\n` +
+          `• *User:* ${pushName} (${userPhone})\n` +
+          `• *Total Members:* ${totalParticipants}\n` +
           `• *Selected Option:* ${optionNumber}`;
 
         // Send confirmation back into WhatsApp group
@@ -296,9 +541,56 @@ export class BaileysService implements OnModuleInit {
    */
   async sendTextMessage(toJid: string, text: string) {
     if (!this.sock || !this.isConnected) {
-      throw new Error('WhatsApp Web client is not connected yet.');
+      throw new Error('WhatsApp Web client is not connected yet. Please scan the QR code first.');
     }
-    return this.sock.sendMessage(toJid, { text });
+    const sent = await this.sock.sendMessage(toJid, { text });
+    if (sent?.key?.id) {
+      this.botSentMessageIds.add(sent.key.id);
+    }
+    return sent;
+  }
+
+  /**
+   * Resolves a Group Name (e.g. "Group 1", "Group 2") or JID to its actual WhatsApp @g.us JID
+   */
+  async resolveGroupJid(nameOrJid: string): Promise<{ jid: string; subject: string } | null> {
+    if (!this.sock || !this.isConnected) {
+      return null;
+    }
+
+    const cleanInput = nameOrJid.trim();
+
+    // 1. If it's already a full JID (e.g. 120363xxx@g.us)
+    if (cleanInput.endsWith('@g.us')) {
+      const cached = this.groupMetaCache.get(cleanInput);
+      return { jid: cleanInput, subject: cached?.subject || cleanInput };
+    }
+
+    // 2. Search in cached group metadata
+    for (const [jid, meta] of this.groupMetaCache.entries()) {
+      const subject = (meta?.subject || '').toLowerCase().trim();
+      const target = cleanInput.toLowerCase();
+      if (subject === target || subject.includes(target) || target.includes(subject)) {
+        return { jid, subject: meta?.subject || jid };
+      }
+    }
+
+    // 3. Query all participating groups dynamically from WhatsApp
+    try {
+      const groups = await this.sock.groupFetchAllParticipating();
+      for (const [jid, meta] of Object.entries(groups)) {
+        this.groupMetaCache.set(jid, meta);
+        const subject = (meta?.subject || '').toLowerCase().trim();
+        const target = cleanInput.toLowerCase();
+        if (subject === target || subject.includes(target) || target.includes(subject)) {
+          return { jid, subject: meta?.subject || jid };
+        }
+      }
+    } catch (err) {
+      this.logger.warn(`Could not fetch participating groups from WhatsApp: ${err.message}`);
+    }
+
+    return null;
   }
 
   /**

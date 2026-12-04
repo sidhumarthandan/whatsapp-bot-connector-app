@@ -63,7 +63,11 @@ export class WhatsappController {
   }
 
   /**
-   * Send dynamic message to a WhatsApp group endpoint (Section 6.4)
+   * Send dynamic message to a WhatsApp group endpoint
+   * Allows:
+   * 1. Group Name (e.g. "Group 1", "Group 2")
+   * 2. Group JID (e.g. "120363xxx@g.us")
+   * 3. Broadcast to all allowed groups ("ALL")
    */
   @Post('send-group-message')
   @HttpCode(HttpStatus.OK)
@@ -76,5 +80,11 @@ export class WhatsappController {
       success: true,
       data: result,
     };
+  }
+
+  @Post('send-message')
+  @HttpCode(HttpStatus.OK)
+  async sendMessage(@Body() body: SendGroupMessageDto) {
+    return this.sendGroupMessage(body);
   }
 }
