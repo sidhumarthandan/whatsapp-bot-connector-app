@@ -4,6 +4,7 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
   useMultiFileAuthState,
+  WAMessage,
   WASocket,
 } from '@whiskeysockets/baileys';
 import * as qrcode from 'qrcode-terminal';
@@ -15,10 +16,11 @@ import * as fs from 'fs';
 import { ConfigService } from '@nestjs/config';
 import { WhatsappService } from './whatsapp.service';
 import { GroupsService } from '../groups/groups.service';
+import { extractInteractiveOrTextInput } from './baileys-buttons.helper';
 import {
-  extractInteractiveOrTextInput,
-  sendInteractiveButtons,
-} from './baileys-buttons.helper';
+  extractPollUpdateMessage,
+  resolvePollVoteSelection,
+} from './baileys-poll.helper';
 
 interface BotMenuOption {
   id: string;
@@ -54,9 +56,12 @@ export class BaileysService implements OnModuleInit {
   private readonly contactsMap = new Map<string, any>();
 
   // Track active menu sessions per group (groupId -> timestamp of last menu sent)
-  // Ensures user cannot trigger 1 or 2 without bot menu having been sent first
+  // Ensures user cannot trigger 1, 2, 3 without bot menu having been sent first
   private readonly activeGroupMenus = new Map<string, number>();
   private readonly MENU_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes TTL
+
+  // Store sent WhatsApp Poll messages so incoming pollUpdateMessage votes can be decrypted
+  private readonly sentPollsMap = new Map<string, WAMessage>();
 
   constructor(
     private readonly configService: ConfigService,
@@ -96,6 +101,12 @@ export class BaileysService implements OnModuleInit {
       auth: state,
       logger: pino({ level: 'silent' }),
       printQRInTerminal: false, // We use custom qrcode-terminal for clear rendering
+      getMessage: async (key) => {
+        if (key?.id && this.sentPollsMap.has(key.id)) {
+          return this.sentPollsMap.get(key.id)?.message ?? undefined;
+        }
+        return undefined;
+      },
     });
 
     this.sock.ev.on('creds.update', saveCreds);
@@ -211,17 +222,22 @@ export class BaileysService implements OnModuleInit {
           continue;
         }
 
-        // Extract plain text OR interactive button click ID (quick_reply / single_select / list)
-        const extracted = extractInteractiveOrTextInput(msg.message);
-        const messageText = extracted.text;
-
-        if (!messageText) continue;
-
         const remoteJid = msg.key.remoteJid || '';
         const isGroup = remoteJid.endsWith('@g.us');
 
         // STRICT PRIVACY: Ignore all 1-on-1 / personal chats immediately and silently
         if (!isGroup) {
+          continue;
+        }
+
+        // Check for Poll vote OR plain text / interactive click
+        const pollUpdate = extractPollUpdateMessage(msg.message);
+        const extracted = pollUpdate
+          ? { text: '', isInteractiveClick: true, displayText: '' }
+          : extractInteractiveOrTextInput(msg.message);
+        let messageText = extracted.text;
+
+        if (!pollUpdate && !messageText) {
           continue;
         }
 
@@ -271,7 +287,11 @@ export class BaileysService implements OnModuleInit {
         }
 
         // Only log for ALLOWED groups to give clear visibility
-        console.log(`📩 [ALLOWED GROUP MSG] Chat: "${groupName}" | Text: "${messageText}"`);
+        if (pollUpdate) {
+          console.log(`🗳️ [ALLOWED GROUP POLL VOTE] Chat: "${groupName}"`);
+        } else {
+          console.log(`📩 [ALLOWED GROUP MSG] Chat: "${groupName}" | Text: "${messageText}"`);
+        }
 
         // Initial sender JID
         let senderJid = msg.key.participant;
@@ -355,18 +375,21 @@ export class BaileysService implements OnModuleInit {
           : '+' + rawSenderPhone.split(':')[0].split('@')[0];
         const pushName = senderProfileName || msg.pushName || 'WhatsApp User';
 
-        // 2. Greeting / Menu request: user says hi / hello / menu / hey / etc.
+        const menuConfig = this.loadBotMenuConfig();
+
+        // 2. Greeting / Menu request: send Approach 2 (WhatsApp Native Poll)
         const isMenuTrigger =
-          normalizedText === 'hi' ||
-          normalizedText === 'hello' ||
-          normalizedText === 'hey' ||
-          normalizedText === 'menu' ||
-          normalizedText === 'start' ||
-          normalizedText === '!menu' ||
-          normalizedText.startsWith('hi') ||
-          normalizedText.startsWith('hello') ||
-          normalizedText.startsWith('menu') ||
-          normalizedText.includes('menu');
+          !pollUpdate &&
+          (normalizedText === 'hi' ||
+            normalizedText === 'hello' ||
+            normalizedText === 'hey' ||
+            normalizedText === 'menu' ||
+            normalizedText === 'start' ||
+            normalizedText === '!menu' ||
+            normalizedText.startsWith('hi') ||
+            normalizedText.startsWith('hello') ||
+            normalizedText.startsWith('menu') ||
+            normalizedText.includes('menu'));
 
         if (isMenuTrigger) {
           console.log('\n====================================================');
@@ -377,38 +400,34 @@ export class BaileysService implements OnModuleInit {
           console.log(`💬 Message     : "${messageText}"`);
           console.log('====================================================');
 
-          const menuConfig = this.loadBotMenuConfig();
           const fallbackLines = menuConfig.options.map((opt) => `*${opt.label}*`);
           const fallbackMenuPrompt =
             `${menuConfig.title}\n` +
-            `📍 *Group:* ${groupName}\n\n` +
-            `${menuConfig.greeting}\n` +
+            `${menuConfig.greeting}\n\n` +
             `${fallbackLines.join('\n')}\n\n` +
             `_${menuConfig.footer}_`;
 
           try {
-            const sent = await sendInteractiveButtons(
-              this.sock,
-              remoteJid,
-              {
-                title: menuConfig.title,
-                text: `📍 *Group:* ${groupName}\n\n${menuConfig.greeting}`,
-                footer: menuConfig.footer,
-                buttons: menuConfig.options.map((opt) => ({
-                  id: opt.id,
-                  text: opt.label,
-                })),
+            const sent = await this.sock.sendMessage(remoteJid, {
+              poll: {
+                name: `${menuConfig.title}\n${menuConfig.greeting}`,
+                values: menuConfig.options.map((opt) => opt.label),
+                selectableCount: 1,
               },
-              {
-                onMessagePrepared: (id) => this.botSentMessageIds.add(id),
-              },
-            );
-            if (sent?.key?.id) this.botSentMessageIds.add(sent.key.id);
+            });
+            if (sent?.key?.id) {
+              this.botSentMessageIds.add(sent.key.id);
+              this.sentPollsMap.set(sent.key.id, sent);
+              if (this.sentPollsMap.size > 200) {
+                const oldestKey = this.sentPollsMap.keys().next().value;
+                if (oldestKey) this.sentPollsMap.delete(oldestKey);
+              }
+            }
             this.activeGroupMenus.set(remoteJid, Date.now());
-            console.log(`✅ [BOT SENT INTERACTIVE MENU] Posted ${menuConfig.options.length} interactive buttons into "${groupName}".`);
+            console.log(`✅ [BOT SENT NATIVE POLL] Posted ${menuConfig.options.length}-option poll into "${groupName}".`);
           } catch (err) {
             this.logger.warn(
-              `Interactive buttons failed (${err.message}); falling back to plain text menu.`,
+              `Native poll failed (${err.message}); falling back to plain text menu.`,
             );
             try {
               const sent = await this.sock.sendMessage(remoteJid, { text: fallbackMenuPrompt });
@@ -423,31 +442,57 @@ export class BaileysService implements OnModuleInit {
           continue;
         }
 
-        // 3. Exact user selection driven dynamically by data/bot-menu.json
-        const menuConfig = this.loadBotMenuConfig();
-        const matchedOption = this.findMatchingMenuOption(normalizedText, menuConfig.options);
+        // 3. Resolve option from either WhatsApp Poll vote OR typed number/keyword
+        let matchedOption: BotMenuOption | null = null;
 
-        // If not a recognized option, do not reply automatically
-        if (!matchedOption) {
-          continue;
+        if (pollUpdate) {
+          const pollCreationId = pollUpdate.pollCreationMessageKey?.id || '';
+          const pollCreationMsg = this.sentPollsMap.get(pollCreationId);
+          if (!pollCreationMsg) {
+            // Ignore votes on polls not created by this bot session
+            continue;
+          }
+
+          const voteResult = resolvePollVoteSelection({
+            pollUpdate,
+            pollCreationMsg,
+            incomingKey: msg.key,
+            meId: this.sock?.user?.id || this.sock?.authState?.creds?.me?.id,
+            meLid: (this.sock?.user as any)?.lid || this.sock?.authState?.creds?.me?.lid,
+            options: menuConfig.options,
+          });
+
+          if (voteResult.error) {
+            this.logger.warn(`Failed to decrypt poll vote in "${groupName}": ${voteResult.error}`);
+            continue;
+          }
+          if (voteResult.isUnvote || !voteResult.matchedOption) {
+            continue;
+          }
+
+          matchedOption = voteResult.matchedOption;
+          messageText = matchedOption.label;
+        } else {
+          matchedOption = this.findMatchingMenuOption(normalizedText, menuConfig.options);
+          if (!matchedOption) {
+            continue;
+          }
+
+          // STATEFUL CHECK for typed text: require active menu within last 5 minutes
+          const lastMenuTimestamp = this.activeGroupMenus.get(remoteJid);
+          const isMenuSessionActive =
+            lastMenuTimestamp && Date.now() - lastMenuTimestamp <= this.MENU_SESSION_TTL_MS;
+
+          if (!isMenuSessionActive) {
+            console.log(`⚠️ Option "${messageText}" ignored because menu was not requested first in "${groupName}".`);
+            continue;
+          }
+
+          this.activeGroupMenus.delete(remoteJid);
         }
 
         const selectedMenu = matchedOption.menuId;
         const optionNumber = matchedOption.label;
-
-        // STATEFUL CHECK: Has the bot menu been shown to this group within the last 5 minutes?
-        // If NO menu was shown, ignore direct 1 / 2 to avoid false triggers in regular chat!
-        const lastMenuTimestamp = this.activeGroupMenus.get(remoteJid);
-        const isMenuSessionActive =
-          lastMenuTimestamp && Date.now() - lastMenuTimestamp <= this.MENU_SESSION_TTL_MS;
-
-        if (!isMenuSessionActive) {
-          console.log(`⚠️ Option "${messageText}" ignored because menu was not requested first in "${groupName}".`);
-          continue;
-        }
-
-        // Consume active menu session so duplicate or subsequent numbers do not re-trigger
-        this.activeGroupMenus.delete(remoteJid);
 
         // Live Metadata Refresh from WhatsApp server:
         // Ensures newly changed group names, bios, or member additions are 100% current!
@@ -490,9 +535,11 @@ export class BaileysService implements OnModuleInit {
         console.log(`📌 Group ID     : ${remoteJid}`);
         console.log(`👤 User Phone   : ${userPhone}`);
         console.log(
-          extracted.isInteractiveClick
-            ? `🔘 Button Tap   : "${extracted.displayText || messageText}" (id: "${messageText}")`
-            : `🔢 User Typed   : "${messageText}"`,
+          pollUpdate
+            ? `🗳️ Poll Vote    : "${optionNumber}"`
+            : extracted.isInteractiveClick
+              ? `🔘 Button Tap   : "${extracted.displayText || messageText}" (id: "${messageText}")`
+              : `🔢 User Typed   : "${messageText}"`,
         );
         console.log(`📄 Option Chosen: ${optionNumber}`);
         console.log('====================================================');
