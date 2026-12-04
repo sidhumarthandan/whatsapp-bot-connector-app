@@ -377,19 +377,12 @@ export class BaileysService implements OnModuleInit {
 
         const menuConfig = this.loadBotMenuConfig();
 
-        // 2. Greeting / Menu request: send Approach 2 (WhatsApp Native Poll)
+        // 2. Strict Bot Trigger: ONLY open menu (Approach 2 Native Poll) when user types "@bot"
+        // Ignores casual greetings like "hi", "hello", "menu", etc.
         const isMenuTrigger =
           !pollUpdate &&
-          (normalizedText === 'hi' ||
-            normalizedText === 'hello' ||
-            normalizedText === 'hey' ||
-            normalizedText === 'menu' ||
-            normalizedText === 'start' ||
-            normalizedText === '!menu' ||
-            normalizedText.startsWith('hi') ||
-            normalizedText.startsWith('hello') ||
-            normalizedText.startsWith('menu') ||
-            normalizedText.includes('menu'));
+          !extracted.isInteractiveClick &&
+          /(?:^|\s)@bot(?:\s|$|[!?,.:;])/i.test(messageText);
 
         if (isMenuTrigger) {
           console.log('\n====================================================');
